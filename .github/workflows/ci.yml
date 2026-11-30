@@ -1,7 +1,5 @@
-﻿# Name of the workflow displayed in GitHub Actions dashboard
-name: Continuous Integration & Delivery
+﻿name: Continuous Integration & Delivery
 
-# Triggers defining when the pipeline should automatically execute
 on:
   push:
     branches:
@@ -15,106 +13,91 @@ on:
       - master
       - develop
       - project
+  schedule:
+    - cron: '15 3 * * 0'
   workflow_dispatch:
 
-# Concurrency settings: cancel any ongoing pipeline run for the same branch/PR when a new commit is pushed
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # === Backend CI: Validates ASP.NET Core Web API (.NET 9) solution and tests ===
+  # Backend CI: build and run unit/integration tests
   backend:
     name: Backend CI (.NET 9)
     runs-on: ubuntu-latest
 
     steps:
-      # Step 1: Check out the repository source code to the runner
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Step 2: Provision .NET 9 SDK environment
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
 
-      # Step 3: Restore all NuGet packages declared in the solution projects
       - name: Restore NuGet Packages
         run: dotnet restore project/backend/ProjectHub.sln
 
-      # Step 4: Compile the solution in Release mode without re-restoring packages
       - name: Build Backend Solution
         run: dotnet build project/backend/ProjectHub.sln --configuration Release --no-restore
 
-      # Step 5: Execute all Unit and Integration tests and gather code coverage data
       - name: Run Unit & Integration Tests
         run: dotnet test project/backend/ProjectHub.sln --configuration Release --no-build --verbosity normal --collect:"XPlat Code Coverage"
         env:
           ASPNETCORE_ENVIRONMENT: Testing
 
-  # === Frontend CI: Validates React TypeScript SPA code quality and build ===
+  # Frontend CI: lint and production bundle verification
   frontend:
     name: Frontend CI (React & Vite)
     runs-on: ubuntu-latest
 
-    # Set default execution path to the frontend folder
     defaults:
       run:
         working-directory: project/frontend
 
     steps:
-      # Step 1: Check out the repository source code to the runner
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Step 2: Provision Node.js 20 environment with npm cache enabled
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
           cache-dependency-path: project/frontend/package-lock.json
 
-      # Step 3: Clean, deterministic install of npm dependencies from package-lock.json
       - name: Install NPM Dependencies
         run: npm ci
 
-      # Step 4: Execute ESLint static analysis to verify code conventions and rules
       - name: Run ESLint
         run: npm run lint
 
-      # Step 5: Verify TypeScript type checks and compile production Vite bundle
       - name: Build Frontend Application
         run: npm run build
 
-  # === Docker Publish: Build and publish container images to GitHub Container Registry (GHCR) ===
+  # Container publish to GHCR after passing CI checks
   docker-publish:
     name: Build & Push Images to GHCR
     runs-on: ubuntu-latest
     needs: [backend, frontend]
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/project'))
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/project'))
     permissions:
       contents: read
       packages: write
 
     steps:
-      # Step 1: Check out repository source code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Step 2: Lowercase repository owner for GHCR naming compliance
       - name: Prepare GHCR Registry Names
-        run: |
-          echo "OWNER_LC=${OWNER,,}" >> ${GITHUB_ENV}
+        run: echo "OWNER_LC=${OWNER,,}" >> ${GITHUB_ENV}
         env:
           OWNER: '${{ github.repository_owner }}'
 
-      # Step 3: Set up Docker Buildx for modern layer caching
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Step 4: Log in to GitHub Container Registry (ghcr.io)
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -122,28 +105,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Step 5: Build and push Backend image (.NET 9 Runtime)
       - name: Build and Push Backend Image
         uses: docker/build-push-action@v6
         with:
           context: ./project/backend
           file: ./project/backend/Dockerfile
+          pull: true
           push: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           tags: |
             ghcr.io/${{ env.OWNER_LC }}/projecthub-api:latest
             ghcr.io/${{ env.OWNER_LC }}/projecthub-api:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=projecthub-backend
+          cache-to: type=gha,mode=max,scope=projecthub-backend
 
-      # Step 6: Build and push Frontend image (Nginx + static dist)
       - name: Build and Push Frontend Image
         uses: docker/build-push-action@v6
         with:
           context: ./project/frontend
           file: ./project/frontend/Dockerfile
+          pull: true
           push: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           tags: |
             ghcr.io/${{ env.OWNER_LC }}/projecthub-web:latest
             ghcr.io/${{ env.OWNER_LC }}/projecthub-web:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=projecthub-frontend
+          cache-to: type=gha,mode=max,scope=projecthub-frontend
